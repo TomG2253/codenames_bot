@@ -3,6 +3,7 @@ import re
 import sys
 import json
 import time
+import difflib
 import functools
 import unicodedata
 from dotenv import load_dotenv
@@ -50,12 +51,12 @@ HOMOGLYPHS_MAP = str.maketrans({
 
 
 def normalize_word(word):
-    """Supprime les accents/caracteres invisibles et convertit les homoglyphes en ASCII A-Z."""
+    """Supprime les accents/caracteres invisibles et convertit les homoglyphes/ligatures en ASCII A-Z."""
     no_invisible = "".join(c for c in word if unicodedata.category(c) not in ("Cf", "Cc", "Cs"))
-    nfkd = unicodedata.normalize("NFKD", no_invisible)
-    without_accents = "".join(c for c in nfkd if not unicodedata.combining(c)).upper()
-    ascii_mapped = without_accents.translate(HOMOGLYPHS_MAP).strip()
-    return "".join(c for c in ascii_mapped if c.isascii() and c.isalpha())
+    ascii_mapped = no_invisible.upper().translate(HOMOGLYPHS_MAP)
+    nfkd = unicodedata.normalize("NFKD", ascii_mapped)
+    without_accents = "".join(c for c in nfkd if not unicodedata.combining(c)).strip()
+    return "".join(c for c in without_accents if c.isascii() and c.isalpha())
 
 
 def validate_clue_anti_cheat(clue, board_words):
@@ -142,7 +143,7 @@ def join_room(page, room_code, pseudo):
 
 
 def select_role_in_lobby(page, role_code):
-    """Ferme le Quick Guide puis clique sur le bouton .joinTeam du slot exact (blueOp, blueSpy, redOp, redSpy)."""
+    """Ferme le Quick Guide avant et apres le clic sur le bouton .joinTeam du slot exact."""
     dismiss_quick_guide(page)
     target = ROLE_CONFIG[role_code]
     slot_name = SLOT_MAP.get(role_code)
@@ -152,12 +153,14 @@ def select_role_in_lobby(page, role_code):
         join_btn.wait_for(state="visible", timeout=3000)
         join_btn.click()
         print(f"[LOBBY] Role rejoint automatiquement : {target['label']} ({slot_name}).")
+        time.sleep(0.4)
+        dismiss_quick_guide(page)
     except Exception as e:
         print(f"[LOBBY] Impossible de rejoindre {target['label']} automatiquement ({e}). Cliquez manuellement sur JOIN TEAM.")
 
 
 def submit_spymaster_clue(page, clue, count):
-    """Saisit l'indice, choisit le nombre dans la popup Radix et valide avec fallback JS anti-timeout."""
+    """Saisit l'indice, choisit le nombre dans la popup Radix sans timeout 30s et valide."""
     dismiss_quick_guide(page)
     if not AUTO_SUBMIT_SPYMASTER:
         print(f"--> ACTION MANUELLE : Saisissez '{clue}' et le chiffre '{count}' dans le navigateur.")
@@ -174,33 +177,37 @@ def submit_spymaster_clue(page, clue, count):
         time.sleep(0.25)
 
         count_trigger = clue_slot.locator('button[aria-haspopup="dialog"]').first
-        try:
-            count_trigger.click(timeout=2000, force=True)
-        except Exception:
-            count_trigger.evaluate("el => el.click()")
-
-        time.sleep(0.45)
-
         target_num = str(count)
-        number_btn = page.locator('[role="dialog"] button, [data-radix-popper-content-wrapper] button').filter(
+        dialog_btns = page.locator('[role="dialog"] button, [data-radix-popper-content-wrapper] button').filter(
             has_text=re.compile(rf"^{re.escape(target_num)}$")
-        ).first
+        )
 
-        if number_btn.count() == 0:
-            number_btn = page.locator("button").filter(has_text=re.compile(rf"^{re.escape(target_num)}$")).last
+        # Ouvre la popup Radix avec verification effective de son apparition
+        for _ in range(2):
+            if dialog_btns.count() > 0:
+                break
+            try:
+                count_trigger.click(timeout=1500, force=True)
+            except Exception:
+                count_trigger.evaluate("el => el.click()", timeout=1500)
+            time.sleep(0.35)
+
+        number_btn = dialog_btns.first if dialog_btns.count() > 0 else page.locator("button").filter(
+            has_text=re.compile(rf"^{re.escape(target_num)}$")
+        ).last
 
         try:
-            number_btn.click(timeout=2000, force=True)
+            number_btn.click(timeout=1500, force=True)
         except Exception:
-            number_btn.evaluate("el => el.click()")
+            number_btn.evaluate("el => el.click()", timeout=1500)
 
-        time.sleep(0.45)
+        time.sleep(0.35)
 
         submit_btn = clue_slot.locator('button[data-slot="tooltip-trigger"]').last
         try:
-            submit_btn.click(timeout=2000, force=True)
+            submit_btn.click(timeout=1500, force=True)
         except Exception:
-            submit_btn.evaluate("el => el.click()")
+            submit_btn.evaluate("el => el.click()", timeout=1500)
 
         # Verification que le formulaire s'est bien ferme apres l'envoi
         for _ in range(6):
@@ -211,7 +218,7 @@ def submit_spymaster_clue(page, clue, count):
 
         # Deuxieme tentative directe via JS si le bouton est reste actif
         if submit_btn.count() > 0:
-            submit_btn.evaluate("el => el.click()")
+            submit_btn.evaluate("el => el.click()", timeout=1500)
             time.sleep(0.5)
             if clue_slot.locator('input[type="text"]').count() == 0:
                 print(f"[AUTO] Indice '{clue}' ({count}) valide apres relance JS.")
@@ -235,9 +242,9 @@ def click_end_guessing_button(page):
             if end_btn.count() > 0 and end_btn.is_visible() and end_btn.is_enabled():
                 time.sleep(0.4)
                 try:
-                    end_btn.click(timeout=2000, force=True)
+                    end_btn.click(timeout=1500, force=True)
                 except Exception:
-                    end_btn.evaluate("el => el.click()")
+                    end_btn.evaluate("el => el.click()", timeout=1500)
                 print("[OPERATIVE] Bouton 'End Guessing' (coche verte) clique pour terminer le tour.")
                 return True
     except Exception:
@@ -296,6 +303,30 @@ def check_game_over(state, banner_text=""):
     return False, ""
 
 
+def resolve_board_word(raw_word, unrevealed_cards):
+    """Fait correspondre un mot propose par le LLM aux cartes non revelees (ligatures + tolerance orthographique)."""
+    target_norm = normalize_word(raw_word)
+    if not target_norm:
+        return None, ""
+
+    norm_to_word = {}
+    for c in unrevealed_cards:
+        w = c.get("word", "")
+        n = normalize_word(w)
+        if n:
+            norm_to_word[n] = w
+
+    if target_norm in norm_to_word:
+        return norm_to_word[target_norm], target_norm
+
+    close = difflib.get_close_matches(target_norm, list(norm_to_word.keys()), n=1, cutoff=0.8)
+    if close:
+        matched_norm = close[0]
+        return norm_to_word[matched_norm], matched_norm
+
+    return None, target_norm
+
+
 def execute_operative_guesses(page, guesses, my_team):
     """Clique sur chaque carte une par une, valide via le doigt vert et verifie le Game Log."""
     dismiss_quick_guide(page)
@@ -311,13 +342,26 @@ def execute_operative_guesses(page, guesses, my_team):
     at_least_one_good = False
 
     for step_idx, raw_word in enumerate(guesses, start=1):
-        target_norm = normalize_word(raw_word)
-        print(f"\n[OPERATIVE] Tentative {step_idx}/{len(guesses)} sur '{raw_word}'...")
+        current_state = extract_game_state(page)
+        unrevealed_cards = [c for c in current_state["cards"] if not c["revealed"] and c["word"]]
+        matched_board_word, target_norm = resolve_board_word(raw_word, unrevealed_cards)
 
-        # 1. Localise la carte sur le plateau (zone superieure vide a 35% de hauteur)
+        if matched_board_word and normalize_word(raw_word) != target_norm:
+            print(f"[OPERATIVE] Correction orthographique : '{raw_word}' -> '{matched_board_word}'")
+
+        display_word = matched_board_word or raw_word
+        print(f"\n[OPERATIVE] Tentative {step_idx}/{len(guesses)} sur '{display_word}'...")
+
+        if not matched_board_word:
+            print(f"[OPERATIVE] Carte '{raw_word}' introuvable parmi les cartes non revelees. Arret.")
+            break
+
+        # 1. Localise la carte sur le plateau (zone superieure vide a 35% de hauteur, avec support ligatures OE/AE)
         card_info = page.evaluate("""(targetNorm) => {
             function norm(s) {
-                return s.normalize("NFKD").replace(/[\\u0300-\\u036f]/g, "").toUpperCase().replace(/[^A-Z]/g, "");
+                return s.replace(/Œ/g, "OE").replace(/Æ/g, "AE")
+                    .normalize("NFKD").replace(/[\\u0300-\\u036f]/g, "")
+                    .toUpperCase().replace(/[^A-Z]/g, "");
             }
 
             const articles = Array.from(document.querySelectorAll("article"))
@@ -341,7 +385,7 @@ def execute_operative_guesses(page, guesses, my_team):
         }""", target_norm)
 
         if not card_info.get("found"):
-            print(f"[OPERATIVE] Carte '{raw_word}' introuvable ou deja revelee. Arret.")
+            print(f"[OPERATIVE] Carte '{display_word}' introuvable ou deja revelee. Arret.")
             break
 
         # 2. Tente jusqu'a 2 fois de faire apparaitre et cliquer sur le doigt vert de la carte
@@ -349,7 +393,9 @@ def execute_operative_guesses(page, guesses, my_team):
         for click_try in range(2):
             already_visible = page.evaluate("""(targetNorm) => {
                 function norm(s) {
-                    return s.normalize("NFKD").replace(/[\\u0300-\\u036f]/g, "").toUpperCase().replace(/[^A-Z]/g, "");
+                    return s.replace(/Œ/g, "OE").replace(/Æ/g, "AE")
+                        .normalize("NFKD").replace(/[\\u0300-\\u036f]/g, "")
+                        .toUpperCase().replace(/[^A-Z]/g, "");
                 }
                 const articles = Array.from(document.querySelectorAll("article"))
                     .filter(el => (el.getAttribute("style") || "").includes("--CardColor"));
@@ -384,7 +430,9 @@ def execute_operative_guesses(page, guesses, my_team):
                 time.sleep(0.35)
                 finger_clicked = page.evaluate("""(targetNorm) => {
                     function norm(s) {
-                        return s.normalize("NFKD").replace(/[\\u0300-\\u036f]/g, "").toUpperCase().replace(/[^A-Z]/g, "");
+                        return s.replace(/Œ/g, "OE").replace(/Æ/g, "AE")
+                            .normalize("NFKD").replace(/[\\u0300-\\u036f]/g, "")
+                            .toUpperCase().replace(/[^A-Z]/g, "");
                     }
                     const articles = Array.from(document.querySelectorAll("article"))
                         .filter(el => (el.getAttribute("style") || "").includes("--CardColor"));
@@ -419,7 +467,7 @@ def execute_operative_guesses(page, guesses, my_team):
                 break
 
         if not finger_clicked:
-            print(f"[FALLBACK] Bouton doigt vert introuvable pour '{raw_word}'. Validez manuellement.")
+            print(f"[FALLBACK] Bouton doigt vert introuvable pour '{display_word}'. Validez manuellement.")
             break
 
         # 3. Attente active (jusqu'a 4s) de l'apparition du clic dans le Game Log
@@ -437,7 +485,7 @@ def execute_operative_guesses(page, guesses, my_team):
                 break
 
         if not matched_entry:
-            print(f"[OPERATIVE] Confirmation de '{raw_word}' non detectee dans les logs apres 4s. Arret par securite.")
+            print(f"[OPERATIVE] Confirmation de '{display_word}' non detectee dans les logs apres 4s. Arret par securite.")
             break
 
         result_color = matched_entry["result"]
@@ -455,7 +503,7 @@ def execute_operative_guesses(page, guesses, my_team):
             print(f"[OPERATIVE] Bonne carte ({result_color}) ! Enchainement sur le mot suivant...")
             time.sleep(0.5)
         else:
-            print(f"[OPERATIVE] Carte '{raw_word}' est {result_color} (attendu : {expected_team}). Fin immediate du tour.")
+            print(f"[OPERATIVE] Carte '{display_word}' est {result_color} (attendu : {expected_team}). Fin immediate du tour.")
             return False
 
     # 4. Fin de tour volontaire si tous les mots prevus ont ete trouves
@@ -604,9 +652,9 @@ def display_game_state(state, title="ANALYSE DU PLATEAU ET DES LOGS"):
     return True
 
 
-def analyze_team_clues(history, my_team):
-    """Calcule deterministiquement quels indices de l'equipe sont incomplets."""
-    team_tag = my_team.upper()
+def analyze_team_clues(history, target_team):
+    """Calcule deterministiquement l'etat de chaque indice d'une equipe (trouves, clics rates, manquants)."""
+    team_tag = target_team.upper()
     clues = []
     current_clue = None
 
@@ -618,6 +666,7 @@ def analyze_team_clues(history, my_team):
                 except ValueError:
                     cnt = 1
                 current_clue = {
+                    "order": len(clues) + 1,
                     "clue": entry["word"],
                     "count": cnt,
                     "found": [],
@@ -634,6 +683,7 @@ def analyze_team_clues(history, my_team):
 
     surplus = sum(max(0, len(c["found"]) - c["count"]) for c in clues)
     incomplete = []
+    solved = []
 
     for c in clues:
         deficit = max(0, c["count"] - len(c["found"]))
@@ -643,27 +693,33 @@ def analyze_team_clues(history, my_team):
             surplus -= absorbed
         if deficit > 0:
             incomplete.append({
+                "order": c["order"],
                 "clue": c["clue"],
                 "count": c["count"],
                 "found": c["found"],
+                "other_clicks": c["other_clicks"],
                 "missing_count": deficit
             })
+        else:
+            solved.append(c)
 
     total_missing = sum(item["missing_count"] for item in incomplete)
     return {
         "all_clues": clues,
+        "solved": solved,
         "incomplete": incomplete,
         "total_missing": total_missing
     }
 
 
 def generate_spymaster_clue(board_state, my_team):
-    """Genere un indice realiste dans la langue exacte du plateau avec polysemie Assassin et mode desespere."""
+    """Genere un indice realiste et adapte au score dans la langue exacte du plateau."""
     all_words = [c["word"] for c in board_state["cards"] if c["word"]]
     unrevealed = [c for c in board_state["cards"] if not c["revealed"] and c["word"]]
 
     my_words = [c["word"] for c in unrevealed if c["role"] == my_team]
-    enemy_words = [c["word"] for c in unrevealed if c["role"] not in [my_team, "neutral", "assassin"]]
+    enemy_team = "blue" if my_team == "red" else "red"
+    enemy_words = [c["word"] for c in unrevealed if c["role"] == enemy_team]
     neutral_words = [c["word"] for c in unrevealed if c["role"] == "neutral"]
     assassin_words = [c["word"] for c in unrevealed if c["role"] == "assassin"]
     formatted_logs = [h["formatted"] for h in board_state["history"]]
@@ -674,35 +730,66 @@ def generate_spymaster_clue(board_state, my_team):
         return None
 
     clue_stats = analyze_team_clues(board_state["history"], my_team)
-    is_desperate = len(enemy_words) == 1 and len(my_words) >= 2
+    enemy_clue_stats = analyze_team_clues(board_state["history"], enemy_team)
+    my_count = len(my_words)
+    enemy_count = len(enemy_words)
+    score_diff = my_count - enemy_count  # > 0 = en retard, < 0 = en avance
 
-    if is_desperate:
-        needed_with_bonus = max(1, len(my_words) - 1)
-        print(f"[STRATEGIE] SITUATION DESESPEREE : L'adversaire n'a plus qu'1 carte ({enemy_words[0]}). Objectif : finir nos {len(my_words)} cartes ce tour-ci !")
-        desperate_instruction = (
+    if enemy_count == 1 and my_count >= 2:
+        needed_with_bonus = max(1, my_count - 1)
+        print(f"[STRATEGIE] SITUATION DESESPEREE : L'adversaire n'a plus qu'1 carte ({enemy_words[0]}). Objectif : finir nos {my_count} cartes ce tour-ci !")
+        tactical_instruction = (
             f"ALERTE BALLE DE MATCH ADVERSE (SITUATION DESESPEREE) :\n"
             f"- L'equipe adverse n'a plus qu'1 SEULE CARTE ({enemy_words}) : si tu lui rends la main, elle gagne au tour suivant !\n"
-            f"- Il te reste {len(my_words)} carte(s) ({my_words}). Meme si ton Agent trouve 3 cartes sur 4 et s'arrete, VOUS PERDEZ.\n"
-            f"- REGLE IMPERATIVE DU TOUT POUR LE TOUT : Donne un indice ambitieux avec `count` = {len(my_words)} (ou au minimum `count` = {needed_with_bonus} afin que ton Agent puisse piffer la {len(my_words)}e carte grace a son essai bonus N+1). Accepte un lien large/creatif sur les derniers mots tant que tu evites l'Assassin ({assassin_words}) et la derniere carte adverse ({enemy_words})."
+            f"- Il te reste {my_count} carte(s) ({my_words}). Meme si ton Agent trouve {my_count - 1} carte(s) et s'arrete, VOUS PERDEZ.\n"
+            f"- REGLE IMPERATIVE DU TOUT POUR LE TOUT : Donne un indice ambitieux avec `count` = {my_count} (ou au minimum `count` = {needed_with_bonus} afin que ton Agent puisse piffer la {my_count}e carte grace a son essai bonus N+1). Accepte un lien large/creatif sur les derniers mots tant que tu evites l'Assassin ({assassin_words}) et la derniere carte adverse ({enemy_words})."
         )
+        neutral_rule = "En situation desesperee, un mot NEUTRE en 3e position mentale est acceptable si cela permet de finir maintenant."
+    elif score_diff >= 2:
+        print(f"[STRATEGIE] EN RETARD ({my_count} vs {enemy_count}) -> Prise de risque offensive (indices a 3 mots) !")
+        tactical_instruction = (
+            f"MODE RATTRAPAGE OFFENSIF (NOUS SOMMES EN RETARD : {my_count} cartes contre {enemy_count} adverses) :\n"
+            f"- Vise en priorite un indice a 3 mots avec une passerelle culturelle, une expression composee exacte ou un lien concret assume.\n"
+            f"- Garde un veto absolu sur l'Assassin ({assassin_words}) et les mots adverses ({enemy_words})."
+        )
+        neutral_rule = "Si un mot NEUTRE apparait dans le Top 2 mental, rejette l'indice."
+    elif score_diff <= -2:
+        target_hint = 1 if my_count == 1 else 2
+        print(f"[STRATEGIE] EN AVANCE ({my_count} vs {enemy_count}) -> Rythme maitrise ({target_hint}-3 mots propres).")
+        tactical_instruction = (
+            f"MODE AVANCE MAITRISEE (NOUS MENONS : {my_count} cartes contre {enemy_count} adverses) :\n"
+            f"- Privilegie la precision (2 mots tres solides, ou {target_hint} mot pour conclure). Ne force pas un 3e mot douteux."
+        )
+        neutral_rule = "Si un mot NEUTRE apparait dans le Top 2 mental, rejette l'indice ou reduis `count`."
     else:
-        desperate_instruction = (
-            "MODE NORMAL : Privilegie la precision (2 ou 3 mots solides). "
-            "Si un mot NEUTRE apparait dans le Top 2 des associations mentales les plus evidentes (ex: donner LITERATURE alors que BOOK est neutre), REJETTE cet indice ou reduis `count`."
+        print(f"[STRATEGIE] SCORE SERRE ({my_count} vs {enemy_count}) -> Audace calculee (2 ou 3 mots).")
+        tactical_instruction = (
+            f"MODE NORMAL (SCORE SERRE : {my_count} cartes contre {enemy_count} adverses) :\n"
+            f"- Privilegie la precision (2 ou 3 mots solides, concrets ou relies par une expression idiomatique exacte)."
         )
+        neutral_rule = "Si un mot NEUTRE apparait dans le Top 2 mental, rejette l'indice ou reduis `count`."
 
     if clue_stats["incomplete"]:
         incomplete_desc = "\n".join(
-            f"  - Indice '{ic['clue']} ({ic['count']})' : trouve {ic['found']}, reste {ic['missing_count']} mot(s) cache(s) sur le plateau."
+            f"  - Tour #{ic['order']} '{ic['clue']} ({ic['count']})' : trouve {ic['found']}, reste {ic['missing_count']} mot(s) cache(s)."
             for ic in clue_stats["incomplete"]
         )
         catchup_instruction = (
             f"INDICES PRECEDENTS INCOMPLETS DETECTES ({clue_stats['total_missing']} mot(s) en attente) :\n"
             f"{incomplete_desc}\n"
-            "CONSIGNE SOUPLE : Si un de ces anciens mots s'integre naturellement dans une combinaison avec tes autres mots du tour, inclus-le dans ton nouvel indice et ton `count`. Sinon, laisse-le en `leftover_targets` pour l'essai bonus."
+            "CONSIGNE : Si un de ces anciens mots s'integre naturellement dans une combinaison avec tes autres mots du tour, inclus-le dans ton nouvel indice et ton `count`. Sinon, laisse-le en `leftover_targets` pour l'essai bonus."
         )
     else:
         catchup_instruction = "AUCUN INDICE INCOMPLET : Tous tes indices precedents ont ete trouves. Laisse `leftover_targets` vide `[]`."
+
+    if enemy_clue_stats["incomplete"]:
+        enemy_context = (
+            f"INDICES ADVERSES EN COURS ({enemy_team.upper()}) : "
+            + ", ".join(f"'{ic['clue']} ({ic['count']})'" for ic in enemy_clue_stats["incomplete"])
+            + ". Evite tout indice qui evoquerait leurs cibles."
+        )
+    else:
+        enemy_context = "INDICES ADVERSES : Aucun indice adverse en suspens."
 
     if board_lang == "FRANÇAIS":
         language_strict_rule = (
@@ -724,27 +811,30 @@ Tu es un Maitre-Espion d'elite au jeu Codenames (equipe {my_team.upper()}).
 LANGUE OBLIGATOIRE DU PLATEAU : {board_lang}. Tu dois penser et donner ton indice EXCLUSIVEMENT en {board_lang}.
 
 ETAT DU PLATEAU (mots encore caches) :
-- TES MOTS A FAIRE DEVINER ({len(my_words)}) : {my_words}
-- MOTS ADVERSES ({len(enemy_words)} restant(s) - INTERDICTION ABSOLUE) : {enemy_words}
+- TES MOTS A FAIRE DEVINER ({my_count}) : {my_words}
+- MOTS ADVERSES ({enemy_count} restant(s) - INTERDICTION ABSOLUE) : {enemy_words}
 - MOTS NEUTRES / BLANCS : {neutral_words}
 - ASSASSIN (VETO ABSOLU) : {assassin_words}
 - TOUS LES MOTS VISIBLES DU PLATEAU : {all_words}
 - HISTORIQUE DU GAME LOG : {formatted_logs}
 
 CONTEXTE TACTIQUE :
-{desperate_instruction}
+{tactical_instruction}
 
 SUIVI DES TOURS PRECEDENTS :
 {catchup_instruction}
 
+{enemy_context}
+
 SIMULATION ANTI-PIEGES OBLIGATOIRE AVANT DE REPONDRE :
-1. Choisis un indice candidat en {board_lang} reliant tes mots cibles.
+1. Choisis un indice candidat en {board_lang} reliant tes mots cibles par un lien concret, une expression composee exacte (ex: 'rose des sables' pour CHOCOLAT + SABLE) ou une reference culturelle directe.
+   - INTERDICTION DES LIENS EN DEUX SAUTS : Chaque mot de `target_words` doit avoir un lien DIRECT avec ton indice (pas de chaine du type "CHAUSSON -> sandale -> plage -> SABLE"). Si un 3e mot necessite une gymnastique mentale, reduis `count` a 2 mots solides.
 2. TEST DE POLYSEMIE DE L'ASSASSIN ({assassin_words}) : Examine TOUS les sens possibles du mot Assassin (sens propre, sens figure, expression courante, domaine technique ou botanique).
    - Exemple fatal a eviter : si l'Assassin est BOUTON et que tu donnes PLANTE, un joueur pensera immediatement au 'bouton floral' et cliquera sur l'Assassin !
    - Si l'un des doubles sens de l'Assassin ({assassin_words}) se rattache a ton indice, REJETTE IMMEDIATEMENT cet indice.
 3. TEST DU TOP 3 : Regarde TOUS les mots caches du plateau ({my_words + enemy_words + neutral_words + assassin_words}) et classe les 3 mots auxquels un joueur humain penserait EN PREMIER en voyant ton indice.
    - Si l'ASSASSIN ({assassin_words}) ou un MOT ADVERSE ({enemy_words}) apparait dans ce Top 3, REJETTE IMMEDIATEMENT cet indice et cherche un autre angle.
-   - En mode normal, si un mot NEUTRE ({neutral_words}) est dans le Top 2 mental, change d'indice.
+   - {neutral_rule}
 
 REGLES ANTI-TRICHE STRICTES :
 - {language_strict_rule}
@@ -759,7 +849,7 @@ Reponds UNIQUEMENT avec un objet JSON valide, sans texte ni balise markdown auto
     "count": 2,
     "target_words": ["MOT1", "MOT2"],
     "leftover_targets": [],
-    "clue_style": "direct, large/thematique ou tout-pour-le-tout",
+    "clue_style": "direct, expression-idiomatique, large/thematique ou tout-pour-le-tout",
     "reasoning": "Explication en {board_lang} du test de polysemie de l'Assassin, du Top 3 mental et de la strategie choisie"
 }}
 """
@@ -789,21 +879,29 @@ Reponds UNIQUEMENT avec un objet JSON valide, sans texte ni balise markdown auto
 
 
 def generate_operative_guesses(board_state, my_team):
-    """Classe les choix par certitude, exclut uniquement les mots adverses indiscutables et gere le pif en N+1."""
+    """Securise d'abord les cibles directes du nouvel indice, place le rattrapage en fin et evite l'auto-censure."""
     cards = board_state["cards"]
     history = board_state["history"]
+    all_words = [c["word"] for c in cards if c["word"]]
     unrevealed_words = [c["word"] for c in cards if not c["revealed"] and c["word"]]
     formatted_logs = [h["formatted"] for h in history]
+    board_lang = detect_board_language(all_words)
     clue_stats = analyze_team_clues(history, my_team)
 
     latest_clue = clue_stats["all_clues"][-1] if clue_stats["all_clues"] else None
     current_n = latest_clue["count"] if latest_clue else 1
     current_word = latest_clue["clue"] if latest_clue else "INCONNU"
 
-    # Analyse prudente des indices adverses : on n'exclut que les cibles 100 % evidentes
+    # 1. Filtrage prudent des indices adverses : jamais d'exclusion sans indice adverse ni sur nos propres cibles
     enemy_team = "blue" if my_team == "red" else "red"
     enemy_clue_stats = analyze_team_clues(history, enemy_team)
-    if enemy_clue_stats["incomplete"]:
+    if not enemy_clue_stats["all_clues"]:
+        enemy_avoid_rule = (
+            f"AUCUN INDICE ADVERSE ENREGISTRE POUR LE MOMENT :\n"
+            f"- L'equipe adverse ({enemy_team.upper()}) n'a encore donne aucun indice.\n"
+            f"- REGLE ABSOLUE : Laisse `avoided_enemy_words` STRICTEMENT VIDE `[]`."
+        )
+    elif enemy_clue_stats["incomplete"]:
         enemy_clues_desc = "\n".join(
             f"  - Indice adverse '{ic['clue']} ({ic['count']})' : deja trouve {ic['found']}, reste {ic['missing_count']} mot(s) adverse(s) cache(s)."
             for ic in enemy_clue_stats["incomplete"]
@@ -811,20 +909,16 @@ def generate_operative_guesses(board_state, my_team):
         enemy_avoid_rule = (
             f"FILTRE PRUDENT DES CARTES ADVERSES ({enemy_team.upper()}) :\n"
             f"{enemy_clues_desc}\n"
-            f"- Pour chaque indice adverse ci-dessus, identifie UNIQUEMENT le(s) {enemy_clue_stats['total_missing']} mot(s) restant(s) dont le lien est 100 % EVIDENT et INDISCUTABLE (association directe immediate, ex: 'GREEN' -> 'TEA' ou 'POISON').\n"
-            f"- NE SUR-FILTRE PAS : L'adversaire a pu rater son indice ou viser autre chose. Si un mot n'a qu'un lien faible, indirect ou tire par les cheveux avec l'indice adverse, NE L'ECARTE PAS (surtout s'il correspond bien a ton propre indice '{current_word}').\n"
-            f"- Exclue uniquement ces cibles adverses indiscutables de tes choix et de ton pif en N+1."
-        )
-    elif enemy_clue_stats["all_clues"]:
-        all_enemy_str = ", ".join(f"'{c['clue']} ({c['count']})'" for c in enemy_clue_stats["all_clues"])
-        enemy_avoid_rule = (
-            f"INDICES ADVERSES PASSES ({enemy_team.upper()}) : {all_enemy_str}.\n"
-            f"- Evite uniquement un mot restant qui serait une evidence absolue pour l'un de ces indices."
+            f"- Identifie UNIQUEMENT le(s) mot(s) restant(s) dont le lien avec l'indice adverse est 100 % EVIDENT et INDISCUTABLE.\n"
+            f"- PRIORITE A TES PROPRES INDICES : Ne mets JAMAIS un mot dans `avoided_enemy_words` s'il correspond aussi a ton propre indice '{current_word}' ou a l'un de tes anciens indices incomplets.\n"
+            f"- Si le lien avec l'indice adverse est faible ou discutable, NE L'ECARTE PAS."
         )
     else:
-        enemy_avoid_rule = "AUCUN INDICE ADVERSE ENREGISTRE POUR LE MOMENT."
+        enemy_avoid_rule = (
+            f"TOUS LES INDICES ADVERSES PASSES SONT DEJA RESOLUS : laisse `avoided_enemy_words` vide `[]`."
+        )
 
-    # Calcul exact des cartes restantes pour chaque equipe (9 pour l'equipe qui commence, 8 pour l'autre)
+    # Calcul exact des cartes restantes pour chaque equipe
     first_team = next((h["team"].lower() for h in history if h.get("type") == "clue"), None)
     my_total = 9 if first_team == my_team else (8 if first_team == enemy_team else 9)
     enemy_total = 9 if first_team == enemy_team else (8 if first_team == my_team else 9)
@@ -833,6 +927,7 @@ def generate_operative_guesses(board_state, my_team):
     enemy_revealed = sum(1 for c in cards if c["revealed"] and c["role"] == enemy_team)
     my_remaining = max(1, my_total - my_revealed)
     enemy_remaining = max(1, enemy_total - enemy_revealed)
+    score_diff = my_remaining - enemy_remaining  # > 0 = en retard, < 0 = en avance
 
     max_allowed_by_rules = current_n + 1
     is_desperate = (enemy_remaining == 1) and (my_remaining <= max_allowed_by_rules) and (my_remaining > current_n)
@@ -842,6 +937,7 @@ def generate_operative_guesses(board_state, my_team):
         if not (latest_clue and ic["clue"] == latest_clue["clue"] and ic["count"] == latest_clue["count"] and len(ic["found"]) == 0)
     ]
 
+    # 2. Regle d'or : securiser d'abord les N mots du nouvel indice, puis placer le rattrapage en N ou N+1
     if is_desperate:
         print(f"[STRATEGIE] SITUATION DESESPEREE : Adversaire a 1 carte restante, nous a {my_remaining} cartes. Activation du pif en N+1 ({my_remaining} essais) !")
         catchup_rule = (
@@ -850,18 +946,24 @@ def generate_operative_guesses(board_state, my_team):
             f"- Il te reste {my_remaining} carte(s) pour gagner IMMEDIATEMENT ce tour-ci, et les regles t'autorisent jusqu'a {max_allowed_by_rules} essais ({current_n} + 1 bonus).\n"
             f"- CONSIGNE IMPERATIVE : Ta liste `guesses` DOIT contenir EXACTEMENT {my_remaining} mots !\n"
             f"  1. Mets d'abord les {current_n} mots les plus lies a '{current_word} ({current_n})'.\n"
-            f"  2. Pour le {my_remaining}e mot (essai bonus N+1), PIFFE le candidat le plus plausible parmi les mots restants (en ecartant uniquement les cibles adverses 100 % evidentes) afin de tenter de voler la victoire maintenant."
+            f"  2. Pour le {my_remaining}e mot (essai bonus N+1), choisis le candidat le plus plausible parmi les mots restants (hors `avoided_enemy_words`)."
         )
     elif past_incomplete:
-        past_list = ", ".join(f"'{ic['clue']} ({ic['count']})' (manque {ic['missing_count']} mot)" for ic in past_incomplete)
+        past_lines = []
+        for ic in past_incomplete:
+            failed_str = f" (clics rates : {ic['other_clicks']})" if ic["other_clicks"] else ""
+            past_lines.append(
+                f"  - '{ic['clue']} ({ic['count']})' : trouve {ic['found']}{failed_str} -> manque {ic['missing_count']} mot(s)."
+            )
+        past_list = "\n".join(past_lines)
         max_guesses = current_n + 1
         catchup_rule = (
-            f"RATTRAPAGE DISPONIBLE (JUSQU'A {max_guesses} CHOIX) : En plus du nouvel indice '{current_word} ({current_n})', "
-            f"les anciens indices suivants sont incomplets : {past_list}.\n"
-            f"REGLE DE PRIORISATION PAR CERTITUDE :\n"
-            f"- Evalue la force du lien de chaque mot candidat (qu'il vienne de '{current_word}' ou de {past_list}) et trie ta liste du PLUS EVIDENT au MOINS EVIDENT.\n"
-            f"- N'utilise le rattrapage que si le lien avec l'ancien indice est REELLEMENT evident et sans ambiguite (pas d'association tiree par les cheveux).\n"
-            f"- Propose jusqu'a {max_guesses} mots (arrete a {current_n} mots si aucun mot de rattrapage n'est convaincant)."
+            f"RATTRAPAGE DISPONIBLE (JUSQU'A {max_guesses} CHOIX = {current_n} NOUVEAUX + 1 BONUS N+1) :\n"
+            f"Anciens indices incomplets :\n{past_list}\n"
+            f"REGLE D'OR DE PRIORITE (ANTI-GASPILLAGE DE TOUR) :\n"
+            f"1. PRIORITE AU NOUVEL INDICE : Place EN PREMIER dans `guesses` les {current_n} mots indiscutables du nouvel indice '{current_word} ({current_n})'.\n"
+            f"2. POSITION DU RATTRAPAGE : Le mot de rattrapage d'un ancien indice incomplet ne doit JAMAIS passer en position #1 devant une cible sure du nouvel indice (sauf s'il correspond aussi directement au nouvel indice '{current_word}'). Place-le APRES les cibles sures de '{current_word}', en position {current_n} ou {max_guesses}.\n"
+            f"3. {'Nous sommes en retard (' + str(my_remaining) + ' vs ' + str(enemy_remaining) + ') : ajoute ce ' + str(max_guesses) + 'e mot de rattrapage des qu une piste credible existe.' if score_diff >= 0 else 'Nous sommes en avance (' + str(my_remaining) + ' vs ' + str(enemy_remaining) + ') : n ajoute ce ' + str(max_guesses) + 'e mot de rattrapage que si le lien est direct et serieux.'}"
         )
     else:
         catchup_rule = (
@@ -871,6 +973,7 @@ def generate_operative_guesses(board_state, my_team):
 
     prompt = f"""
 Tu es Agent dans l'equipe {my_team.upper()} au jeu Codenames.
+LANGUE OBLIGATOIRE DU PLATEAU : {board_lang}. Tu dois penser et rediger toute ta reponse EXCLUSIVEMENT en {board_lang}.
 
 SITUATION DU SCORE :
 - Cartes restantes pour ton equipe ({my_team.upper()}) : {my_remaining}
@@ -885,13 +988,18 @@ HISTORIQUE DU GAME LOG : {formatted_logs}
 CONSIGNES IMPERATIVES :
 {catchup_rule}
 
+REGLES DE QUALITE :
+- Recopie EXACTEMENT l'orthographe des mots telle qu'elle apparait dans `unrevealed_words` (ex: ŒUVRE, TAMBOUR, LUMIÈRE).
+- EXPRESSIONS EXACTES ET SENS PREMIERS : Nomme l'expression idiomatique exacte ou le concept reel qui relie l'indice au mot (ex: 'rose des sables' pour SABLE -> CHOCOLAT, ou plage/ponte pour SABLE -> TORTUE). N'invente jamais de formule artificielle ni d'association en deux sauts (ex: "nuit -> cinema -> pop-corn").
+
 Reponds UNIQUEMENT avec un objet JSON valide, sans texte ni balise markdown autour :
 {{
     "detected_clue": "{current_word} ({current_n})",
-    "avoided_enemy_words": ["UNIQUEMENT_LES_MOTS_ADVERSES_100_POURCENT_EVIDENTS"],
+    "catchup_candidates": ["MOT_RATTRAPAGE_EVENTUEL"],
+    "avoided_enemy_words": [],
     "catchup_used": true,
-    "guesses": ["MOT_PLUS_EVIDENT", "MOT_DEUXIEME_EVIDENT"],
-    "reasoning": "Justification de l'ordre choisi en precisant quels mots indiscutables ont ete ecartes pour l'adversaire"
+    "guesses": ["MOT_NOUVEL_INDICE_1", "MOT_NOUVEL_INDICE_2", "MOT_RATTRAPAGE_EN_FIN"],
+    "reasoning": "Justification en {board_lang} de l'ordre choisi (cibles sures du nouvel indice en premier, puis rattrapage eventuel)"
 }}
 """
     for attempt in range(3):
@@ -1062,6 +1170,8 @@ def run_bot():
                     decision = generate_operative_guesses(state, cfg["team"])
                     print("\n>>> ACTION OPERATIVE <<<")
                     print(f"    INDICE LU : {decision.get('detected_clue', 'Non precise')}")
+                    if decision.get("catchup_candidates"):
+                        print(f"    RATTRAPAGE VISÉ : {', '.join(decision['catchup_candidates'])}")
                     if decision.get("avoided_enemy_words"):
                         print(f"    EVITES (ADV) : {', '.join(decision['avoided_enemy_words'])}")
                     print(f"    MOTS      : {' -> '.join(decision.get('guesses', []))}")
